@@ -13,37 +13,42 @@ assertEqual(idle.secondsFromConfig('nope', 10), 10, 'idle rejects invalid second
 
 assertDeepEqual(
   idle.timeoutsForPowerSource({ screensaver: 150, lock: 1810 }, false, 10, 20),
-  { screensaver: 150, lock: 1810 },
+  { screensaver: 150, lock: 1810, displayOff: null },
   'idle uses shared timeouts on AC'
 )
 assertDeepEqual(
   idle.timeoutsForPowerSource({ screensaver: 150, lock: 1810, battery: { lock: 610 } }, true, 10, 20),
-  { screensaver: 150, lock: 610 },
+  { screensaver: 150, lock: 610, displayOff: null },
   'idle overrides only configured battery timeouts'
 )
 assertDeepEqual(
   idle.timeoutsForPowerSource({ screensaver: 150, lock: 1810, battery: { screensaver: 'invalid', lock: 610 } }, true, 10, 20),
-  { screensaver: 150, lock: 610 },
+  { screensaver: 150, lock: 610, displayOff: null },
   'idle falls back to shared timeouts for invalid battery overrides'
 )
 assertDeepEqual(
+  idle.timeoutsForPowerSource({ displayOff: 2410, battery: { displayOff: 910 } }, true, 10, 20),
+  { screensaver: 10, lock: 20, displayOff: 910 },
+  'idle overrides display-off on battery'
+)
+assertDeepEqual(
   idle.timeoutsForPowerSource({}, true, 10, 20),
-  { screensaver: 10, lock: 20 },
+  { screensaver: 10, lock: 20, displayOff: null },
   'idle keeps defaults without optional battery configuration'
 )
 assertDeepEqual(
-  idle.idleTimerPlan({ screensaver: 150, lock: 300 }, 1),
-  { screensaverDelay: 149, lockDelay: 299 },
+  idle.idleTimerPlan({ screensaver: 150, lock: 300, displayOff: 900 }, 1),
+  { screensaverDelay: 149, lockDelay: 299, displayOffDelay: 899 },
   'idle schedules both actions from the last activity'
 )
 assertDeepEqual(
-  idle.powerChangeTimerPlan({ screensaver: 150, lock: 610 }, 200, false),
-  { screensaverDelay: 0, lockDelay: 610 },
+  idle.powerChangeTimerPlan({ screensaver: 150, lock: 610, displayOff: 910 }, 1000, false, false),
+  { screensaverDelay: 0, lockDelay: 610, displayOffDelay: 0 },
   'power change starts an overdue screensaver now and restarts lock'
 )
 assertDeepEqual(
-  idle.powerChangeTimerPlan({ screensaver: 150, lock: 610 }, 200, true),
-  { screensaverDelay: null, lockDelay: 610 },
+  idle.powerChangeTimerPlan({ screensaver: 150, lock: 610, displayOff: 910 }, 200, true, true),
+  { screensaverDelay: null, lockDelay: 610, displayOffDelay: null },
   'power change keeps a visible screensaver and restarts lock'
 )
 

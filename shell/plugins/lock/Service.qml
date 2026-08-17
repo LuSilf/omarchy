@@ -17,6 +17,7 @@ Item {
   readonly property string currentBackgroundLink: stateHome + "/omarchy/current/background"
 
   property bool lockRequested: false
+  property bool idleInitiated: false
   property bool pendingSessionLock: false
   property bool authenticatingPassword: false
   property bool fingerprintAuthenticating: false
@@ -125,15 +126,16 @@ Item {
     if (fingerprintPam.active) fingerprintPam.abort()
   }
 
-  function beginLock() {
+  function beginLock(idleInitiated) {
     if (!passwordPamConfigured) {
       logEvent("lock-denied: missing-pam")
       return false
     }
 
     resetAuthenticationState()
+    root.idleInitiated = !!idleInitiated
     lockRequested = true
-    armBlankTimer()
+    if (!root.idleInitiated) armBlankTimer()
     logEvent("lock-requested")
     queueSessionLock()
 
@@ -157,6 +159,7 @@ Item {
     sessionLock.locked = false
     logEvent("unlocked")
     runWake()
+    idleInitiated = false
   }
 
   function armBlankTimer() {
@@ -165,8 +168,12 @@ Item {
   }
 
   function runWake() {
+    if (root.idleInitiated && root.shell) {
+      var idleService = root.shell.firstPartyServiceFor("omarchy.idle")
+      if (idleService && typeof idleService.handleLockInteraction === "function") idleService.handleLockInteraction()
+    }
     if (!wakeProcess.running) wakeProcess.running = true
-    if (lockRequested) armBlankTimer()
+    if (lockRequested && !root.idleInitiated) armBlankTimer()
   }
 
   function runBlank() {
@@ -258,6 +265,7 @@ Item {
         pendingSessionLockTimer.stop()
         root.resetAuthenticationState()
         root.runWake()
+        root.idleInitiated = false
       }
     }
 
@@ -476,7 +484,7 @@ Item {
   }
 
   onAuthenticatingPasswordChanged: {
-    if (!lockRequested) return
+    if (!lockRequested || root.idleInitiated) return
     if (authenticatingPassword) idleBlankTimer.stop()
     else armBlankTimer()
   }
@@ -512,7 +520,13 @@ Item {
 
     function lock(): string {
       if (!root.passwordPamConfigured) return "missing-pam"
-      if (!root.locked && !root.beginLock()) return "failed"
+      if (!root.locked && !root.beginLock(false)) return "failed"
+      return "ok"
+    }
+
+    function idleLock(): string {
+      if (!root.passwordPamConfigured) return "missing-pam"
+      if (!root.locked && !root.beginLock(true)) return "failed"
       return "ok"
     }
 

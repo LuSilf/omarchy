@@ -5,7 +5,11 @@
 # omarchy:name=lock
 # omarchy:examples=omarchy system lock
 
-omarchy-shell lock lock >/dev/null
+if [[ ${OMARCHY_IDLE_LOCK:-} == "true" ]]; then
+  omarchy-shell lock idleLock >/dev/null
+else
+  omarchy-shell lock lock >/dev/null
+fi
 
 # Set keyboard layout to default (first layout)
 hyprctl switchxkblayout all 0 > /dev/null 2>&1

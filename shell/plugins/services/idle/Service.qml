@@ -21,6 +21,7 @@ Item {
   readonly property var powerAwareTimeouts: IdleModel.timeoutsForPowerSource(idleConfig, UPower.onBattery, defaultScreensaverSeconds, defaultLockSeconds)
   readonly property int screensaverTimeoutSeconds: powerAwareTimeouts.screensaver
   readonly property int lockTimeoutSeconds: powerAwareTimeouts.lock
+  readonly property var displayOffTimeoutSeconds: powerAwareTimeouts.displayOff
   readonly property int idleMonitorTimeoutSeconds: 1
   readonly property bool idleEnabled: stayAwakeStateLoaded && !stayAwake
   readonly property string screensaverClass: "org.omarchy.screensaver"
@@ -31,11 +32,16 @@ Item {
   property bool pendingStayAwakePersist: false
   property bool idledThisCycle: false
   property bool screensaverStartedThisCycle: false
+  property bool displayOffArmed: false
+  property bool displaysOffThisCycle: false
+  property bool ignoreActivityUntilIdleAfterLock: false
   property double idleStartedAtMs: 0
   property int cycleScreensaverTimeoutSeconds: defaultScreensaverSeconds
   property int cycleLockTimeoutSeconds: defaultLockSeconds
+  property var cycleDisplayOffTimeoutSeconds: null
   property int cycleScreensaverDelaySeconds: 0
   property int cycleLockDelaySeconds: 0
+  property int cycleDisplayOffDelaySeconds: 0
   property string lastEvent: "starting"
   property string lastEventAt: ""
   property var screensaverWindows: ({})
@@ -80,9 +86,10 @@ Item {
     screensaverLaunchGraceTimer.stop()
     root.idledThisCycle = false
     root.screensaverStartedThisCycle = false
-    root.idleStartedAtMs = 0
+    root.ignoreActivityUntilIdleAfterLock = root.displayOffArmed
+    if (!root.displayOffArmed) root.idleStartedAtMs = 0
     resetScreensaverWindows()
-    runProcess(lockProcess, "lock", "omarchy-system-lock")
+    runProcess(lockProcess, "lock", "OMARCHY_IDLE_LOCK=true omarchy-system-lock")
   }
 
   function idleElapsedSeconds() {
@@ -104,6 +111,23 @@ Item {
     else lockTimer.restart()
   }
 
+  function turnDisplaysOff() {
+    if (!root.displayOffArmed || root.displaysOffThisCycle) return
+    root.displayOffArmed = false
+    root.displaysOffThisCycle = true
+    runProcess(displayOffProcess, "display-off", "[[ $(omarchy-shell lock isLocked 2>/dev/null) == \"true\" ]] && omarchy-brightness-keyboard off && omarchy-brightness-display off")
+  }
+
+  function armDisplayOff(delaySeconds) {
+    displayOffTimer.stop()
+    root.displayOffArmed = delaySeconds !== null
+    if (delaySeconds === null) return
+
+    root.cycleDisplayOffDelaySeconds = delaySeconds
+    if (delaySeconds === 0) turnDisplaysOff()
+    else displayOffTimer.restart()
+  }
+
   function startIdleCycle() {
     if (root.idledThisCycle) {
       logEvent("idle-cycle-already-running")
@@ -113,16 +137,20 @@ Item {
     root.idleStartedAtMs = Date.now() - root.idleMonitorTimeoutSeconds * 1000
     root.cycleScreensaverTimeoutSeconds = root.screensaverTimeoutSeconds
     root.cycleLockTimeoutSeconds = root.lockTimeoutSeconds
+    root.cycleDisplayOffTimeoutSeconds = root.displayOffTimeoutSeconds
     var plan = IdleModel.idleTimerPlan({
       screensaver: root.cycleScreensaverTimeoutSeconds,
-      lock: root.cycleLockTimeoutSeconds
+      lock: root.cycleLockTimeoutSeconds,
+      displayOff: root.cycleDisplayOffTimeoutSeconds
     }, root.idleElapsedSeconds())
 
     logEvent("idle-cycle-start", "screensaver=" + root.cycleScreensaverTimeoutSeconds + " lock=" + root.cycleLockTimeoutSeconds)
     root.idledThisCycle = true
     root.screensaverStartedThisCycle = false
+    root.displaysOffThisCycle = false
     resetScreensaverWindows()
 
+    armDisplayOff(plan.displayOffDelay)
     if (plan.lockDelay === 0) {
       armLock(plan.lockDelay, "lock-timeout-immediate")
       return
@@ -133,30 +161,44 @@ Item {
   }
 
   function rearmForPowerSourceChange() {
-    if (!root.idleEnabled || !root.idledThisCycle) return
+    if (!root.idleEnabled || root.idleStartedAtMs <= 0) return
+    if (!root.idledThisCycle && !root.displayOffArmed && !root.displaysOffThisCycle) return
 
     root.cycleScreensaverTimeoutSeconds = root.screensaverTimeoutSeconds
     root.cycleLockTimeoutSeconds = root.lockTimeoutSeconds
+    root.cycleDisplayOffTimeoutSeconds = root.displayOffTimeoutSeconds
     var plan = IdleModel.powerChangeTimerPlan({
       screensaver: root.cycleScreensaverTimeoutSeconds,
-      lock: root.cycleLockTimeoutSeconds
-    }, root.idleElapsedSeconds(), root.screensaverStartedThisCycle)
+      lock: root.cycleLockTimeoutSeconds,
+      displayOff: root.cycleDisplayOffTimeoutSeconds
+    }, root.idleElapsedSeconds(), root.screensaverStartedThisCycle, root.displaysOffThisCycle)
 
-    logEvent("idle-power-change", "screensaver=" + root.cycleScreensaverTimeoutSeconds + " lock=" + root.cycleLockTimeoutSeconds)
-    if (!root.screensaverStartedThisCycle) armScreensaver(plan.screensaverDelay)
-    armLock(plan.lockDelay, "lock-timeout-after-power-change")
+    logEvent("idle-power-change", "screensaver=" + root.cycleScreensaverTimeoutSeconds + " lock=" + root.cycleLockTimeoutSeconds + " display-off=" + root.cycleDisplayOffTimeoutSeconds)
+    if (root.idledThisCycle) {
+      if (!root.screensaverStartedThisCycle) armScreensaver(plan.screensaverDelay)
+      armLock(plan.lockDelay, "lock-timeout-after-power-change")
+    }
+    if (!root.displaysOffThisCycle) armDisplayOff(plan.displayOffDelay)
   }
 
-  function cancelIdleCycle(reason) {
+  function handleLockInteraction() {
+    cancelIdleCycle("lock-activity", false)
+  }
+
+  function cancelIdleCycle(reason, wake) {
     logEvent("idle-cycle-cancel", reason || "requested")
     screensaverTimer.stop()
     lockTimer.stop()
+    displayOffTimer.stop()
     screensaverLaunchGraceTimer.stop()
 
-    if (root.screensaverStartedThisCycle) runProcess(wakeProcess, "wake", "omarchy-system-wake")
+    if (wake !== false && (root.screensaverStartedThisCycle || root.displaysOffThisCycle)) runProcess(wakeProcess, "wake", "omarchy-system-wake")
 
     root.idledThisCycle = false
     root.screensaverStartedThisCycle = false
+    root.displayOffArmed = false
+    root.displaysOffThisCycle = false
+    root.ignoreActivityUntilIdleAfterLock = false
     root.idleStartedAtMs = 0
     resetScreensaverWindows()
   }
@@ -206,7 +248,11 @@ Item {
   }
 
   function handleActiveSignal() {
-    if (!root.idledThisCycle) return
+    if (root.ignoreActivityUntilIdleAfterLock) {
+      logEvent("idle-monitor-active", "ignoring lock transition")
+      return
+    }
+    if (!root.idledThisCycle && !root.displayOffArmed && !root.displaysOffThisCycle) return
 
     // Starting the screensaver can make the compositor report activity. Keep
     // the lock timer running once the screensaver exists (or during its short
@@ -224,8 +270,14 @@ Item {
     logEvent("idle-monitor", idleMonitor.isIdle ? "idle" : "active")
     if (!root.idleEnabled) return
 
-    if (idleMonitor.isIdle) startIdleCycle()
-    else handleActiveSignal()
+    if (idleMonitor.isIdle) {
+      if (root.ignoreActivityUntilIdleAfterLock) {
+        root.ignoreActivityUntilIdleAfterLock = false
+        logEvent("idle-monitor", "lock transition settled")
+        return
+      }
+      startIdleCycle()
+    } else handleActiveSignal()
   }
 
   function statusJson() {
@@ -240,17 +292,22 @@ Item {
       onBattery: UPower.onBattery,
       screensaver: root.idledThisCycle ? root.cycleScreensaverTimeoutSeconds : root.screensaverTimeoutSeconds,
       lock: root.idledThisCycle ? root.cycleLockTimeoutSeconds : root.lockTimeoutSeconds,
+      displayOff: root.idledThisCycle ? root.cycleDisplayOffTimeoutSeconds : root.displayOffTimeoutSeconds,
       screensaverDelay: root.idledThisCycle ? root.cycleScreensaverDelaySeconds : root.screensaverTimeoutSeconds,
       lockDelay: root.idledThisCycle ? root.cycleLockDelaySeconds : root.lockTimeoutSeconds,
+      displayOffDelay: root.displayOffArmed ? root.cycleDisplayOffDelaySeconds : null,
+      displaysOff: root.displaysOffThisCycle,
       screensaverWindows: root.screensaverWindowCount,
       timers: {
         screensaver: screensaverTimer.running,
         lock: lockTimer.running,
+        displayOff: displayOffTimer.running,
         screensaverLaunchGrace: screensaverLaunchGraceTimer.running
       },
       processes: {
         screensaver: screensaverProcess.running,
         lock: lockProcess.running,
+        displayOff: displayOffProcess.running,
         wake: wakeProcess.running
       },
       lastEvent: root.lastEvent,
@@ -324,6 +381,13 @@ Item {
   }
 
   Timer {
+    id: displayOffTimer
+    interval: root.cycleDisplayOffDelaySeconds * 1000
+    repeat: false
+    onTriggered: root.turnDisplaysOff()
+  }
+
+  Timer {
     id: screensaverLaunchGraceTimer
     interval: 3000
     repeat: false
@@ -351,6 +415,10 @@ Item {
   Process {
     id: lockProcess
     onExited: function(exitCode, exitStatus) { root.logEvent("process-exit", "lock exitCode=" + exitCode + " status=" + exitStatus) }
+  }
+  Process {
+    id: displayOffProcess
+    onExited: function(exitCode, exitStatus) { root.logEvent("process-exit", "display-off exitCode=" + exitCode + " status=" + exitStatus) }
   }
   Process {
     id: wakeProcess

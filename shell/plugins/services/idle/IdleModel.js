@@ -4,16 +4,26 @@ function secondsFromConfig(value, fallback) {
   return Math.floor(n)
 }
 
+function optionalSecondsFromConfig(value) {
+  if (value === undefined || value === null || value === "") return null
+  var n = Number(value)
+  if (!isFinite(n) || n < 0) return null
+  return Math.floor(n)
+}
+
 function timeoutsForPowerSource(config, onBattery, defaultScreensaver, defaultLock) {
   var idleConfig = config && typeof config === "object" && !Array.isArray(config) ? config : {}
   var sharedScreensaver = secondsFromConfig(idleConfig.screensaver, defaultScreensaver)
   var sharedLock = secondsFromConfig(idleConfig.lock, defaultLock)
+  var sharedDisplayOff = optionalSecondsFromConfig(idleConfig.displayOff)
   var batteryConfig = onBattery && idleConfig.battery && typeof idleConfig.battery === "object" && !Array.isArray(idleConfig.battery)
     ? idleConfig.battery : {}
+  var batteryDisplayOff = optionalSecondsFromConfig(batteryConfig.displayOff)
 
   return {
     screensaver: secondsFromConfig(batteryConfig.screensaver, sharedScreensaver),
-    lock: secondsFromConfig(batteryConfig.lock, sharedLock)
+    lock: secondsFromConfig(batteryConfig.lock, sharedLock),
+    displayOff: batteryDisplayOff === null ? sharedDisplayOff : batteryDisplayOff
   }
 }
 
@@ -29,15 +39,17 @@ function idleTimerPlan(timeouts, elapsed) {
   var profile = timeouts && typeof timeouts === "object" ? timeouts : {}
   return {
     screensaverDelay: secondsUntil(profile.screensaver, elapsed),
-    lockDelay: secondsUntil(profile.lock, elapsed)
+    lockDelay: secondsUntil(profile.lock, elapsed),
+    displayOffDelay: profile.displayOff === null || profile.displayOff === undefined ? null : secondsUntil(profile.displayOff, elapsed)
   }
 }
 
-function powerChangeTimerPlan(timeouts, elapsed, screensaverStarted) {
+function powerChangeTimerPlan(timeouts, elapsed, screensaverStarted, displaysOff) {
   var profile = timeouts && typeof timeouts === "object" ? timeouts : {}
   return {
     screensaverDelay: screensaverStarted ? null : secondsUntil(profile.screensaver, elapsed),
-    lockDelay: secondsFromConfig(profile.lock, 0)
+    lockDelay: secondsFromConfig(profile.lock, 0),
+    displayOffDelay: displaysOff || profile.displayOff === null || profile.displayOff === undefined ? null : secondsUntil(profile.displayOff, elapsed)
   }
 }
 
@@ -83,6 +95,7 @@ function screensaverWindowsAfter(windows, address, visible) {
 if (typeof module !== "undefined") {
   module.exports = {
     secondsFromConfig: secondsFromConfig,
+    optionalSecondsFromConfig: optionalSecondsFromConfig,
     timeoutsForPowerSource: timeoutsForPowerSource,
     idleTimerPlan: idleTimerPlan,
     powerChangeTimerPlan: powerChangeTimerPlan,

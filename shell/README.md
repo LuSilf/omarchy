@@ -276,12 +276,14 @@ becomes the authoritative file — we do **not** deep-merge defaults back in.
    entries with their own values.
 7. **Idle timings are top-level.** `idle.screensaver` and `idle.lock`
    are seconds since user idle began, so the default lock fires at 300s
-   even if the 150s screensaver starts first.
-8. **Battery overrides are optional.** `idle.battery.screensaver` and
-   `idle.battery.lock` override only the corresponding top-level timeout
-   while UPower reports battery power. Omitted fields keep the top-level
-   value. A power change immediately re-evaluates the screensaver deadline;
-   it restarts the lock timeout from the power change.
+   even if the 150s screensaver starts first. `idle.displayOff` is optional;
+   set it after `idle.lock` to turn off displays while the session is locked.
+8. **Battery overrides are optional.** `idle.battery.screensaver`,
+   `idle.battery.lock`, and `idle.battery.displayOff` override only the
+   corresponding top-level timeout while UPower reports battery power.
+   Omitted fields keep the top-level value. A power change immediately
+   re-evaluates the screensaver and display-off deadlines; it restarts the
+   lock timeout from the power change.
 9. **`version: 1` is required** at the top level. The shell will fall back
    to defaults rather than load an unknown version.
 

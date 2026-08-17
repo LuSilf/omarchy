@@ -34,3 +34,8 @@ mapfile -t shutdown < <(rg '^(pkill|timeout) ' "$call_log")
 [[ ${shutdown[2]} == "pkill -f [o]rg.omarchy.screensaver" ]] ||
   fail "system lock closes the screensaver terminal after ttfx exits" "calls: ${shutdown[*]}"
 pass "system lock waits for ttfx before closing its terminal"
+
+: >"$call_log"
+PATH="$mock_bin:$PATH" CALL_LOG="$call_log" OMARCHY_IDLE_LOCK=true "$ROOT/bin/omarchy-system-lock"
+rg -qx 'omarchy-shell lock idleLock' "$call_log" || fail "idle lock bypasses the stock five-second blank timer"
+pass "idle lock uses the idle-aware lock request"

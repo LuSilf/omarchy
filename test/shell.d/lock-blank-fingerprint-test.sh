@@ -22,8 +22,13 @@ assert(
 )
 
 assert(
-  /onAuthenticatingPasswordChanged: \{\s*if \(!lockRequested\) return\s*if \(authenticatingPassword\) idleBlankTimer\.stop\(\)\s*else armBlankTimer\(\)/.test(serviceQml),
-  'the blank timer is held off by password entry and re-armed when it finishes'
+  /onAuthenticatingPasswordChanged: \{\s*if \(!lockRequested \|\| root\.idleInitiated\) return\s*if \(authenticatingPassword\) idleBlankTimer\.stop\(\)\s*else armBlankTimer\(\)/.test(serviceQml),
+  'the blank timer is held off by password entry and re-armed for manual locks'
+)
+
+assert(
+  /function idleLock\(\): string \{[\s\S]*?root\.beginLock\(true\)/.test(serviceQml),
+  'idle locks skip the lock service five-second blank timer'
 )
 
 assert(
