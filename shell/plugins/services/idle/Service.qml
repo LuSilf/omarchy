@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
+import Quickshell.Services.UPower
 import Quickshell.Wayland
 import "IdleModel.js" as IdleModel
 
@@ -17,11 +18,10 @@ Item {
   readonly property int defaultScreensaverSeconds: 150
   readonly property int defaultLockSeconds: 300
   readonly property var idleConfig: shell && shell.shellConfig && shell.shellConfig.idle ? shell.shellConfig.idle : ({})
-  readonly property int screensaverTimeoutSeconds: secondsFromConfig(idleConfig.screensaver, defaultScreensaverSeconds)
-  readonly property int lockTimeoutSeconds: secondsFromConfig(idleConfig.lock, defaultLockSeconds)
-  readonly property int firstIdleTimeoutSeconds: Math.min(screensaverTimeoutSeconds, lockTimeoutSeconds)
-  readonly property int screensaverDelaySeconds: Math.max(0, screensaverTimeoutSeconds - firstIdleTimeoutSeconds)
-  readonly property int lockDelaySeconds: Math.max(0, lockTimeoutSeconds - firstIdleTimeoutSeconds)
+  readonly property var powerAwareTimeouts: IdleModel.timeoutsForPowerSource(idleConfig, UPower.onBattery, defaultScreensaverSeconds, defaultLockSeconds)
+  readonly property int screensaverTimeoutSeconds: powerAwareTimeouts.screensaver
+  readonly property int lockTimeoutSeconds: powerAwareTimeouts.lock
+  readonly property int idleMonitorTimeoutSeconds: 1
   readonly property bool idleEnabled: stayAwakeStateLoaded && !stayAwake
   readonly property string screensaverClass: "org.omarchy.screensaver"
 
@@ -31,6 +31,11 @@ Item {
   property bool pendingStayAwakePersist: false
   property bool idledThisCycle: false
   property bool screensaverStartedThisCycle: false
+  property double idleStartedAtMs: 0
+  property int cycleScreensaverTimeoutSeconds: defaultScreensaverSeconds
+  property int cycleLockTimeoutSeconds: defaultLockSeconds
+  property int cycleScreensaverDelaySeconds: 0
+  property int cycleLockDelaySeconds: 0
   property string lastEvent: "starting"
   property string lastEventAt: ""
   property var screensaverWindows: ({})
@@ -75,8 +80,28 @@ Item {
     screensaverLaunchGraceTimer.stop()
     root.idledThisCycle = false
     root.screensaverStartedThisCycle = false
+    root.idleStartedAtMs = 0
     resetScreensaverWindows()
     runProcess(lockProcess, "lock", "omarchy-system-lock")
+  }
+
+  function idleElapsedSeconds() {
+    if (root.idleStartedAtMs <= 0) return 0
+    return Math.max(0, (Date.now() - root.idleStartedAtMs) / 1000)
+  }
+
+  function armScreensaver(delaySeconds) {
+    root.cycleScreensaverDelaySeconds = delaySeconds
+    screensaverTimer.stop()
+    if (delaySeconds === 0) launchScreensaver()
+    else screensaverTimer.restart()
+  }
+
+  function armLock(delaySeconds, reason) {
+    root.cycleLockDelaySeconds = delaySeconds
+    lockTimer.stop()
+    if (delaySeconds === 0) lockSystem(reason || "lock-timeout-immediate")
+    else lockTimer.restart()
   }
 
   function startIdleCycle() {
@@ -85,16 +110,41 @@ Item {
       return
     }
 
-    logEvent("idle-cycle-start", "screensaver=" + root.screensaverTimeoutSeconds + " lock=" + root.lockTimeoutSeconds)
+    root.idleStartedAtMs = Date.now() - root.idleMonitorTimeoutSeconds * 1000
+    root.cycleScreensaverTimeoutSeconds = root.screensaverTimeoutSeconds
+    root.cycleLockTimeoutSeconds = root.lockTimeoutSeconds
+    var plan = IdleModel.idleTimerPlan({
+      screensaver: root.cycleScreensaverTimeoutSeconds,
+      lock: root.cycleLockTimeoutSeconds
+    }, root.idleElapsedSeconds())
+
+    logEvent("idle-cycle-start", "screensaver=" + root.cycleScreensaverTimeoutSeconds + " lock=" + root.cycleLockTimeoutSeconds)
     root.idledThisCycle = true
     root.screensaverStartedThisCycle = false
     resetScreensaverWindows()
 
-    if (root.screensaverDelaySeconds === 0) launchScreensaver()
-    else screensaverTimer.restart()
+    if (plan.lockDelay === 0) {
+      armLock(plan.lockDelay, "lock-timeout-immediate")
+      return
+    }
 
-    if (root.lockDelaySeconds === 0) lockSystem("lock-timeout-immediate")
-    else lockTimer.restart()
+    armScreensaver(plan.screensaverDelay)
+    armLock(plan.lockDelay)
+  }
+
+  function rearmForPowerSourceChange() {
+    if (!root.idleEnabled || !root.idledThisCycle) return
+
+    root.cycleScreensaverTimeoutSeconds = root.screensaverTimeoutSeconds
+    root.cycleLockTimeoutSeconds = root.lockTimeoutSeconds
+    var plan = IdleModel.powerChangeTimerPlan({
+      screensaver: root.cycleScreensaverTimeoutSeconds,
+      lock: root.cycleLockTimeoutSeconds
+    }, root.idleElapsedSeconds(), root.screensaverStartedThisCycle)
+
+    logEvent("idle-power-change", "screensaver=" + root.cycleScreensaverTimeoutSeconds + " lock=" + root.cycleLockTimeoutSeconds)
+    if (!root.screensaverStartedThisCycle) armScreensaver(plan.screensaverDelay)
+    armLock(plan.lockDelay, "lock-timeout-after-power-change")
   }
 
   function cancelIdleCycle(reason) {
@@ -103,10 +153,11 @@ Item {
     lockTimer.stop()
     screensaverLaunchGraceTimer.stop()
 
-    if (root.idledThisCycle) runProcess(wakeProcess, "wake", "omarchy-system-wake")
+    if (root.screensaverStartedThisCycle) runProcess(wakeProcess, "wake", "omarchy-system-wake")
 
     root.idledThisCycle = false
     root.screensaverStartedThisCycle = false
+    root.idleStartedAtMs = 0
     resetScreensaverWindows()
   }
 
@@ -186,10 +237,11 @@ Item {
       idle: idleMonitor.isIdle,
       inIdleCycle: root.idledThisCycle,
       screensaverStarted: root.screensaverStartedThisCycle,
-      screensaver: root.screensaverTimeoutSeconds,
-      lock: root.lockTimeoutSeconds,
-      screensaverDelay: root.screensaverDelaySeconds,
-      lockDelay: root.lockDelaySeconds,
+      onBattery: UPower.onBattery,
+      screensaver: root.idledThisCycle ? root.cycleScreensaverTimeoutSeconds : root.screensaverTimeoutSeconds,
+      lock: root.idledThisCycle ? root.cycleLockTimeoutSeconds : root.lockTimeoutSeconds,
+      screensaverDelay: root.idledThisCycle ? root.cycleScreensaverDelaySeconds : root.screensaverTimeoutSeconds,
+      lockDelay: root.idledThisCycle ? root.cycleLockDelaySeconds : root.lockTimeoutSeconds,
       screensaverWindows: root.screensaverWindowCount,
       timers: {
         screensaver: screensaverTimer.running,
@@ -247,24 +299,26 @@ Item {
     return applyStayAwake(!value, true, "ipc")
   }
 
+  // Capture the beginning of inactivity so a later power change can re-evaluate
+  // the screensaver against the same last-activity point.
   IdleMonitor {
     id: idleMonitor
     enabled: root.idleEnabled
-    timeout: root.firstIdleTimeoutSeconds
+    timeout: root.idleMonitorTimeoutSeconds
     respectInhibitors: true
     onIsIdleChanged: root.handleIdleChanged()
   }
 
   Timer {
     id: screensaverTimer
-    interval: root.screensaverDelaySeconds * 1000
+    interval: root.cycleScreensaverDelaySeconds * 1000
     repeat: false
     onTriggered: root.launchScreensaver()
   }
 
   Timer {
     id: lockTimer
-    interval: root.lockDelaySeconds * 1000
+    interval: root.cycleLockDelaySeconds * 1000
     repeat: false
     onTriggered: if (root.idleEnabled && root.idledThisCycle) root.lockSystem("lock-timeout")
   }
@@ -283,6 +337,11 @@ Item {
   Connections {
     target: Hyprland
     function onRawEvent(event) { root.handleHyprlandEvent(event) }
+  }
+
+  Connections {
+    target: UPower
+    function onOnBatteryChanged() { Qt.callLater(root.rearmForPowerSourceChange) }
   }
 
   Process {

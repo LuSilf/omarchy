@@ -169,7 +169,11 @@ Rules:
    First-party non-bar plugins are enabled unless listed in `disabledPlugins[]`.
 6. `barWidget.allowMultiple: true` in the manifest permits multiple instances.
 7. `idle.screensaver` and `idle.lock` are seconds since user idle began.
-8. `version: 1` is required.
+8. `idle.battery.screensaver` and `idle.battery.lock` are optional overrides
+   while UPower reports battery power. Omitted fields use the top-level value.
+   A power change immediately re-evaluates the screensaver deadline and
+   restarts the lock timeout from the power change.
+9. `version: 1` is required.
 
 `config/omarchy/shell.json` describes the fresh-install state. When no
 user `shell.json` exists, defaults are used verbatim. Once the user

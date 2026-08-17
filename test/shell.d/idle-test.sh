@@ -11,6 +11,42 @@ assertEqual(idle.secondsFromConfig('42.9', 10), 42, 'idle floors configured seco
 assertEqual(idle.secondsFromConfig('-1', 10), 10, 'idle rejects negative seconds')
 assertEqual(idle.secondsFromConfig('nope', 10), 10, 'idle rejects invalid seconds')
 
+assertDeepEqual(
+  idle.timeoutsForPowerSource({ screensaver: 150, lock: 1810 }, false, 10, 20),
+  { screensaver: 150, lock: 1810 },
+  'idle uses shared timeouts on AC'
+)
+assertDeepEqual(
+  idle.timeoutsForPowerSource({ screensaver: 150, lock: 1810, battery: { lock: 610 } }, true, 10, 20),
+  { screensaver: 150, lock: 610 },
+  'idle overrides only configured battery timeouts'
+)
+assertDeepEqual(
+  idle.timeoutsForPowerSource({ screensaver: 150, lock: 1810, battery: { screensaver: 'invalid', lock: 610 } }, true, 10, 20),
+  { screensaver: 150, lock: 610 },
+  'idle falls back to shared timeouts for invalid battery overrides'
+)
+assertDeepEqual(
+  idle.timeoutsForPowerSource({}, true, 10, 20),
+  { screensaver: 10, lock: 20 },
+  'idle keeps defaults without optional battery configuration'
+)
+assertDeepEqual(
+  idle.idleTimerPlan({ screensaver: 150, lock: 300 }, 1),
+  { screensaverDelay: 149, lockDelay: 299 },
+  'idle schedules both actions from the last activity'
+)
+assertDeepEqual(
+  idle.powerChangeTimerPlan({ screensaver: 150, lock: 610 }, 200, false),
+  { screensaverDelay: 0, lockDelay: 610 },
+  'power change starts an overdue screensaver now and restarts lock'
+)
+assertDeepEqual(
+  idle.powerChangeTimerPlan({ screensaver: 150, lock: 610 }, 200, true),
+  { screensaverDelay: null, lockDelay: 610 },
+  'power change keeps a visible screensaver and restarts lock'
+)
+
 assertDeepEqual(idle.eventParts({ data: 'a,b,c' }, 2), ['a', 'b', 'c'], 'idle parses raw event data')
 assertDeepEqual(
   idle.eventParts({ parse: function(count) { return ['parsed', count] } }, 4),
