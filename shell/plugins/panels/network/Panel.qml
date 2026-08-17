@@ -16,16 +16,135 @@ Panel {
   // permits — needed for the toggleNetwork method below.
   manageIpc: false
 
-  // Centralized close so callers can't forget to drop the passphrase prompt.
+  // Centralized close so callers can't forget to drop either passphrase prompt.
   function close() {
     root.controller.hide()
     cancelPasswordPrompt()
+    cancelHiddenNetworkPrompt()
   }
 
   function cancelPasswordPrompt() {
     passwordSsid = ""
     passwordText = ""
     identityText = ""
+  }
+
+  function openHiddenNetworkPrompt() {
+    if (wifiMutationBusy) return
+    if (passwordSsid !== "") cancelPasswordPrompt()
+    hiddenNetworkFailure = ""
+    hiddenNetworkPromptOpen = true
+    Qt.callLater(function() {
+      if (root.opened && root.hiddenNetworkPromptOpen) hiddenSsidField.forceActiveFocus()
+    })
+  }
+
+  function cancelHiddenNetworkAttempt() {
+    var process = hiddenConnectProcess
+    if (!hiddenNetworkBusy && !hiddenProcessActive) return
+
+    userCancelled = true
+    hiddenNetworkBusy = false
+    hiddenNetworkPassword = ""
+    if (!process) {
+      activeSerial = 0
+      userCancelled = false
+      return
+    }
+
+    process.request = ""
+    if (process.running) process.running = false
+    if (process.started || process.settling) hiddenSettleWatchdog.restart()
+  }
+
+  function cancelHiddenNetworkPrompt() {
+    cancelHiddenNetworkAttempt()
+    hiddenNetworkPromptOpen = false
+    hiddenNetworkSsid = ""
+    hiddenNetworkPassword = ""
+    hiddenNetworkFailure = ""
+  }
+
+  function submitHiddenNetwork() {
+    var process = hiddenConnectProcess
+    if (!hiddenNetworkPromptOpen || actionKind !== "" || actionProc.running || hiddenNetworkBusy || hiddenProcessActive || !process
+        || hiddenNetworkSsid.length === 0 || hiddenNetworkPassword.length === 0) return
+
+    hiddenNetworkFailure = ""
+    hiddenNetworkBusy = true
+    userCancelled = false
+    attemptSerial += 1
+    activeSerial = attemptSerial
+    process.serial = activeSerial
+    process.started = false
+    process.output = ""
+    process.outputReady = false
+    process.exitReady = false
+    process.settling = true
+    process.request = JSON.stringify({
+      ssid: hiddenNetworkSsid,
+      passphrase: hiddenNetworkPassword,
+      timeoutSeconds: 30
+    })
+    hiddenNetworkPassword = ""
+    hiddenStartWatchdog.restart()
+    process.running = true
+    Qt.callLater(function() {
+      if (root.opened && root.hiddenNetworkPromptOpen && hiddenCancelButton.enabled)
+        hiddenCancelButton.forceActiveFocus()
+    })
+  }
+
+  function hiddenResultCode(process) {
+    if (!process || !process.outputReady) return "failed"
+    try {
+      var result = JSON.parse(process.output)
+      if (result && typeof result.code === "string") return result.code
+    } catch (_error) {
+    }
+    return "failed"
+  }
+
+  function recoverHiddenConnection(process) {
+    if (!process || process.serial !== activeSerial) return
+
+    hiddenStartWatchdog.stop()
+    hiddenSettleWatchdog.stop()
+    var code = hiddenResultCode(process)
+    var stopped = userCancelled
+    activeSerial = 0
+    userCancelled = false
+    hiddenNetworkBusy = false
+    process.request = ""
+    process.settling = false
+    if (process.running) process.running = false
+
+    // Replace the Process after an incomplete startup/settlement. Any late
+    // collector callbacks then belong to the discarded object and cannot be
+    // combined with a later attempt.
+    hiddenConnectLoader.active = false
+    Qt.callLater(function() { hiddenConnectLoader.active = true })
+    handleHiddenConnectionResult(code, stopped)
+  }
+
+  function handleHiddenConnectionResult(code, stopped) {
+    var result = Model.hiddenConnectionResult(code, stopped)
+    hiddenNetworkBusy = false
+    if (result.state === "connected") {
+      hiddenNetworkPromptOpen = false
+      hiddenNetworkSsid = ""
+      hiddenNetworkFailure = ""
+      refresh(true)
+      return
+    }
+    if (result.state === "cancelled") return
+
+    hiddenNetworkFailure = result.message
+    Qt.callLater(function() {
+      if (!root.opened || !root.hiddenNetworkPromptOpen) return
+      if (result.focus === "ssid") hiddenSsidField.forceActiveFocus()
+      else hiddenPasswordField.forceActiveFocus()
+    })
   }
 
   // Live connection details from `ip` / /sys / iw.
@@ -97,6 +216,20 @@ Panel {
   property string passwordSsid: ""
   property string passwordText: ""
   property string identityText: ""
+  property bool hiddenNetworkPromptOpen: false
+  property bool hiddenNetworkBusy: false
+  property string hiddenNetworkSsid: ""
+  property string hiddenNetworkPassword: ""
+  property string hiddenNetworkFailure: ""
+  property int attemptSerial: 0
+  property int activeSerial: 0
+  property bool userCancelled: false
+  readonly property var hiddenConnectProcess: hiddenConnectLoader.item
+  readonly property bool hiddenProcessActive: !!hiddenConnectProcess
+    && (hiddenConnectProcess.running || hiddenConnectProcess.settling || hiddenConnectProcess.request !== "")
+  readonly property bool hiddenWifiFlowActive: hiddenNetworkPromptOpen || hiddenNetworkBusy || hiddenProcessActive
+  readonly property string hiddenConnectionHelperPath: decodeURIComponent(
+    String(Qt.resolvedUrl("hidden_connection.py")).replace(/^file:\/\//, ""))
 
   // ConnectionFailReason values as a plain object, so Model.js helpers stay
   // pure JS and Node-testable.
@@ -108,13 +241,16 @@ Panel {
     WifiClientFailed: ConnectionFailReason.WifiClientFailed
   })
 
-  // True while any wifi action is mid-flight. Rows
-  // disable themselves on this so clicks on the other rows don't silently
-  // no-op against runNetworkAction's serialized guard.
+  // True while an ordinary Wi-Fi row action is mid-flight. Hidden-network
+  // ownership is tracked separately so every mutation entry point can reject
+  // the other flow, including direct function calls and keyboard activation.
   readonly property bool busy: actionKind !== ""
+  readonly property bool wifiMutationBusy: busy || hiddenWifiFlowActive || actionProc.running
 
-  // Index into `wifiNetworks` for keyboard navigation. -1 = no selection.
+  // Row selection and footer selection are separate identities. In particular,
+  // the footer must not move just because a scan changes wifiNetworks.length.
   property int selectedIndex: -1
+  property bool hiddenFooterSelected: false
   property bool wifiActionFocused: false
   property bool cursorActive: false
 
@@ -202,7 +338,7 @@ Panel {
   }
 
   function toggleNetwork() {
-    if (!networkManagerAvailable) return
+    if (!networkManagerAvailable || wifiMutationBusy) return
     Networking.wifiEnabled = !Networking.wifiEnabled
     Qt.callLater(function() { root.refresh(true) })
   }
@@ -312,6 +448,10 @@ Panel {
   }
 
   Component.onDestruction: {
+    // Best effort only: a component teardown cannot wait for asynchronous
+    // NetworkManager cleanup. The helper's volatile profile and next-start
+    // recovery are the hard-kill safety net.
+    cancelHiddenNetworkAttempt()
     if (scannerDevice) scannerDevice.scannerEnabled = false
   }
 
@@ -320,9 +460,10 @@ Panel {
   onOpenedChanged: {
     if (opened) {
       refresh(true)
-      selectedIndex = wifiNetworks.length > 0 ? 0 : -1
+      selectedIndex = wifiStationAvailable && wifiNetworks.length > 0 ? 0 : -1
+      hiddenFooterSelected = wifiStationAvailable && wifiNetworks.length === 0
       wifiActionFocused = false
-      focusSection = wifiNetworks.length > 0 ? "wifi" : "dns"
+      focusSection = wifiStationAvailable ? "wifi" : "dns"
       var idx = dnsProviders.indexOf(dnsProvider)
       dnsIndex = idx >= 0 ? idx : 0
       syncBandIndex()
@@ -344,6 +485,7 @@ Panel {
       internetPingLatency = -1
       internetPingPacketLoss = 0
       setScannerEnabled(false)
+      cancelHiddenNetworkPrompt()
     }
   }
 
@@ -354,7 +496,13 @@ Panel {
   onPasswordSsidChanged: {
     if (passwordSsid === "" && opened) {
       passwordText = ""
-      Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
+      Qt.callLater(function() { if (root.opened && keyCatcher) keyCatcher.forceActiveFocus() })
+    }
+  }
+
+  onHiddenNetworkPromptOpenChanged: {
+    if (!hiddenNetworkPromptOpen && opened) {
+      Qt.callLater(function() { if (root.opened && keyCatcher) keyCatcher.forceActiveFocus() })
     }
   }
 
@@ -362,14 +510,19 @@ Panel {
   // If the list empties (station gone, e.g. wifi off), bounce the cursor
   // back to the DNS row so the panel doesn't end up with no cursor at all.
   onWifiNetworksChanged: {
-    if (wifiNetworks.length === 0) {
+    if (hiddenFooterSelected) {
       selectedIndex = -1
       wifiActionFocused = false
-      if (focusSection === "wifi") focusSection = "dns"
+    } else if (wifiNetworks.length === 0) {
+      selectedIndex = -1
+      wifiActionFocused = false
+      if (wifiStationAvailable && opened) hiddenFooterSelected = true
+      else if (focusSection === "wifi") focusSection = "dns"
     } else if (passwordSsid !== "") {
       var passwordIndex = wifiIndexForSsid(passwordSsid)
       if (passwordIndex >= 0) {
         selectedIndex = passwordIndex
+        hiddenFooterSelected = false
         focusSection = "wifi"
       }
     } else if (selectedIndex >= wifiNetworks.length) {
@@ -383,6 +536,18 @@ Panel {
     }
   }
 
+  onWifiStationAvailableChanged: {
+    if (wifiStationAvailable && opened && selectedIndex < 0 && !hiddenFooterSelected) {
+      if (wifiNetworks.length > 0) selectedIndex = 0
+      else hiddenFooterSelected = true
+    }
+    if (!wifiStationAvailable) {
+      selectedIndex = -1
+      hiddenFooterSelected = false
+      if (focusSection === "wifi") focusSection = "dns"
+    }
+  }
+
   onWifiDeviceChanged: {
     setScannerEnabled(true)
     syncWifiNetworks()
@@ -390,11 +555,21 @@ Panel {
 
   onWifiNetworkObjectsChanged: syncWifiNetworks()
 
-  function selectByDelta(delta) {
-    if (wifiNetworks.length === 0) { selectedIndex = -1; return }
-    if (selectedIndex < 0) selectedIndex = delta > 0 ? 0 : wifiNetworks.length - 1
-    else selectedIndex = Math.max(0, Math.min(wifiNetworks.length - 1, selectedIndex + delta))
+  function applyWifiSelection(selection) {
     wifiActionFocused = false
+    hiddenFooterSelected = selection.target === "footer"
+    selectedIndex = selection.target === "row" ? selection.rowIndex : -1
+    if (selection.target === "dns") focusSection = "dns"
+    else focusSection = "wifi"
+  }
+
+  function selectByDelta(delta) {
+    if (!wifiStationAvailable) {
+      applyWifiSelection({ target: "dns", rowIndex: -1 })
+      return
+    }
+    applyWifiSelection(Model.wifiSelectionAfterMove(
+      selectedIndex, hiddenFooterSelected, wifiNetworks.length, delta))
   }
 
   function canForgetNetwork(net) {
@@ -420,7 +595,9 @@ Panel {
   // connected → disconnect, protected-unknown → password prompt,
   // open/known → connect.
   function activateSelected() {
-    if (busy || selectedIndex < 0 || selectedIndex >= wifiNetworks.length) return
+    if (wifiMutationBusy) return
+    if (hiddenFooterSelected) { openHiddenNetworkPrompt(); return }
+    if (selectedIndex < 0 || selectedIndex >= wifiNetworks.length) return
     var net = wifiNetworks[selectedIndex]
     if (!net) return
     if (wifiActionFocused && canForgetNetwork(net)) { forget(net); return }
@@ -638,7 +815,7 @@ Panel {
   // reconnect is the thing you want to watch, and the details rows above
   // report it as it happens.
   function setBand(band) {
-    if (!band || actionProc.running) return
+    if (!band || wifiMutationBusy) return
 
     root.pendingBand = band
     actionProc.command = ["omarchy-network-band", band]
@@ -665,7 +842,7 @@ Panel {
   }
 
   function setDns(provider) {
-    if (!root.bar || !provider || actionProc.running) return
+    if (!root.bar || !provider || wifiMutationBusy) return
 
     if (provider === "Custom") {
       var launcher = "omarchy-launch-floating-terminal-with-presentation"
@@ -685,10 +862,12 @@ Panel {
   }
 
   function openPasswordPrompt(ssid) {
+    if (actionKind !== "" || actionProc.running || hiddenWifiFlowActive) return
     if (passwordSsid !== ssid) {
       passwordText = ""
       identityText = ""
     }
+    hiddenFooterSelected = false
     passwordSsid = ssid
   }
 
@@ -708,7 +887,7 @@ Panel {
   }
 
   function runNetworkAction(kind, network, callback) {
-    if (actionKind !== "" || !network) return
+    if (actionKind !== "" || actionProc.running || hiddenWifiFlowActive || !network) return
     var ssid = network.name || ""
     actionSsid = ssid
     actionKind = kind
@@ -781,6 +960,104 @@ Panel {
     onStarted: {
       write(secret + "\n")
       secret = ""
+    }
+  }
+
+  // The helper owns the transactional NetworkManager lifecycle. Credentials
+  // cross only its stdin; argv contains only the interpreter and helper path.
+  // A Loader gives an abnormally recovered attempt its own collector object,
+  // so late callbacks cannot be mistaken for a later run.
+  Component {
+    id: hiddenConnectComponent
+
+    Process {
+      id: hiddenConnect
+      property string request: ""
+      property int serial: 0
+      property bool started: false
+      property string output: ""
+      property bool outputReady: false
+      property bool exitReady: false
+      property bool settling: false
+      command: ["/usr/bin/python3", root.hiddenConnectionHelperPath]
+      stdinEnabled: true
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          hiddenConnect.output = text
+          hiddenConnect.outputReady = true
+          if (!hiddenConnect.completeIfReady()) hiddenSettleWatchdog.restart()
+        }
+      }
+
+      function completeIfReady() {
+        if (!outputReady || !exitReady) return false
+        hiddenStartWatchdog.stop()
+        hiddenSettleWatchdog.stop()
+        settling = false
+        request = ""
+        if (serial !== root.activeSerial) return true
+
+        var code = root.hiddenResultCode(hiddenConnect)
+        var stopped = root.userCancelled
+        root.userCancelled = false
+        root.activeSerial = 0
+        root.handleHiddenConnectionResult(code, stopped)
+        return true
+      }
+
+      onStarted: {
+        started = true
+        hiddenStartWatchdog.stop()
+        var pendingRequest = request
+        request = ""
+        if (serial !== root.activeSerial || pendingRequest === "") {
+          running = false
+          hiddenSettleWatchdog.restart()
+          return
+        }
+        try {
+          write(pendingRequest + "\n")
+        } catch (_error) {
+          running = false
+          hiddenSettleWatchdog.restart()
+        }
+      }
+
+      onExited: function(_exitCode) {
+        request = ""
+        exitReady = true
+        if (!completeIfReady()) hiddenSettleWatchdog.restart()
+      }
+    }
+  }
+
+  Loader {
+    id: hiddenConnectLoader
+    active: true
+    sourceComponent: hiddenConnectComponent
+  }
+
+  Timer {
+    id: hiddenStartWatchdog
+    interval: 5000
+    repeat: false
+    onTriggered: {
+      var process = root.hiddenConnectProcess
+      if (process && process.serial === root.activeSerial && !process.started)
+        root.recoverHiddenConnection(process)
+    }
+  }
+
+  Timer {
+    id: hiddenSettleWatchdog
+    // SIGTERM can require promotion reconciliation plus profile cleanup.
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      var process = root.hiddenConnectProcess
+      if (process && process.serial === root.activeSerial && process.settling)
+        root.recoverHiddenConnection(process)
     }
   }
 
@@ -993,7 +1270,7 @@ Panel {
       anchors.fill: parent
       // Freeze the cursor model while the inline password prompt is open;
       // the TextField inside owns input until Esc/Enter/Cancel.
-      blocked: root.passwordSsid !== ""
+      blocked: root.passwordSsid !== "" || root.hiddenNetworkPromptOpen
 
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) {
@@ -1039,18 +1316,12 @@ Panel {
                 root.focusSection = "header"
                 root.headerIndex = 0
               }
-            } else if (root.wifiNetworks.length > 0) {
+            } else if (root.wifiStationAvailable) {
               root.focusSection = "wifi"
-              if (root.selectedIndex < 0) root.selectedIndex = 0
+              if (root.selectedIndex < 0 && !root.hiddenFooterSelected) root.selectByDelta(1)
             }
           } else {  // wifi
-            // k from the top row escapes back up to the DNS row rather than
-            // wrapping around to the bottom of the list.
-            if (dy < 0 && root.selectedIndex <= 0) {
-              root.focusSection = "dns"
-              root.wifiActionFocused = false
-            }
-            else root.selectByDelta(dy)
+            root.selectByDelta(dy)
           }
         }
         if (dx !== 0) {
@@ -1483,9 +1754,45 @@ Panel {
 
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+        footer: Button {
+          width: networkList.width
+          height: implicitHeight
+          text: "Connect hidden network…"
+          fontSize: Style.font.bodySmall
+          foreground: root.bar.foreground
+          fontFamily: root.bar.fontFamily
+          horizontalPadding: Style.spacing.controlPaddingX
+          verticalPadding: Style.spacing.controlPaddingY
+          enabled: !root.busy && !root.hiddenProcessActive
+          hasCursor: root.cursorActive && root.focusSection === "wifi" && root.hiddenFooterSelected
+          onHovered: function(isHovered) {
+            if (!isHovered) return
+            root.cursorActive = true
+            root.focusSection = "wifi"
+            root.selectedIndex = -1
+            root.hiddenFooterSelected = true
+            root.wifiActionFocused = false
+          }
+          onClicked: root.openHiddenNetworkPrompt()
+        }
+
         model: root.wifiStationAvailable ? root.wifiNetworks : []
-        currentIndex: root.selectedIndex
+        currentIndex: !root.hiddenFooterSelected && root.selectedIndex >= 0 ? root.selectedIndex : -1
         onCurrentIndexChanged: if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
+
+        Connections {
+          target: root
+          function onSelectedIndexChanged() {
+            if (!root.hiddenFooterSelected && root.selectedIndex >= 0)
+              networkList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+          }
+          function onHiddenFooterSelectedChanged() {
+            if (root.hiddenFooterSelected) networkList.positionViewAtEnd()
+          }
+          function onWifiNetworksChanged() {
+            if (root.hiddenFooterSelected) networkList.positionViewAtEnd()
+          }
+        }
 
         // Wrapper takes the required props from ListView's delegate context
         // (which doesn't bind into nested `component` declarations like
@@ -1519,6 +1826,103 @@ Panel {
           }
         }
       }
+
+    Item {
+      visible: root.hiddenNetworkPromptOpen
+      width: parent.width
+      height: visible ? hiddenNetworkForm.implicitHeight : 0
+      clip: true
+
+      Column {
+        id: hiddenNetworkForm
+        width: parent.width
+        spacing: Style.space(6)
+
+        TextField {
+          id: hiddenSsidField
+          width: parent.width
+          placeholderText: "SSID"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          foreground: root.bar.foreground
+          horizontalPadding: Style.spacing.controlGap
+          verticalPadding: Style.spacing.controlPaddingY
+          enabled: !root.hiddenNetworkBusy
+          text: root.hiddenNetworkSsid
+          KeyNavigation.tab: hiddenPasswordField
+          KeyNavigation.backtab: hiddenCancelButton
+          onTextChanged: if (text !== root.hiddenNetworkSsid) root.hiddenNetworkSsid = text
+          onAccepted: hiddenPasswordField.forceActiveFocus()
+          Keys.onEscapePressed: root.cancelHiddenNetworkPrompt()
+        }
+
+        TextField {
+          id: hiddenPasswordField
+          width: parent.width
+          password: true
+          placeholderText: "Passphrase"
+          font.family: Style.font.family
+          font.pixelSize: Style.font.body
+          foreground: root.bar.foreground
+          horizontalPadding: Style.spacing.controlGap
+          verticalPadding: Style.spacing.controlPaddingY
+          enabled: !root.hiddenNetworkBusy
+          text: root.hiddenNetworkPassword
+          KeyNavigation.tab: hiddenConnectButton
+          KeyNavigation.backtab: hiddenSsidField
+          onTextChanged: if (text !== root.hiddenNetworkPassword) root.hiddenNetworkPassword = text
+          onAccepted: root.submitHiddenNetwork()
+          Keys.onEscapePressed: root.cancelHiddenNetworkPrompt()
+        }
+
+        Text {
+          visible: root.hiddenNetworkBusy || root.hiddenNetworkFailure !== ""
+          width: parent.width
+          text: root.hiddenNetworkBusy ? "Connecting…" : root.hiddenNetworkFailure
+          color: root.hiddenNetworkFailure !== "" ? root.bar.urgent : root.bar.foreground
+          font.family: root.bar.fontFamily
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Row {
+          spacing: Style.space(6)
+
+          Button {
+            id: hiddenConnectButton
+            text: "Connect"
+            fontSize: Style.font.bodySmall
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            horizontalPadding: Style.spacing.controlPaddingX
+            verticalPadding: Style.spacing.controlPaddingY
+            bordered: true
+            focusable: true
+            enabled: !root.hiddenNetworkBusy && !root.hiddenProcessActive && root.hiddenNetworkSsid.length > 0 && root.hiddenNetworkPassword.length > 0
+            KeyNavigation.tab: hiddenCancelButton
+            KeyNavigation.backtab: hiddenPasswordField
+            Keys.onEscapePressed: root.cancelHiddenNetworkPrompt()
+            onClicked: root.submitHiddenNetwork()
+          }
+
+          Button {
+            id: hiddenCancelButton
+            text: "Cancel"
+            fontSize: Style.font.bodySmall
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            horizontalPadding: Style.spacing.controlPaddingX
+            verticalPadding: Style.spacing.controlPaddingY
+            bordered: true
+            focusable: true
+            enabled: root.hiddenNetworkPromptOpen
+            KeyNavigation.tab: hiddenSsidField
+            KeyNavigation.backtab: hiddenConnectButton
+            Keys.onEscapePressed: root.cancelHiddenNetworkPrompt()
+            onClicked: root.cancelHiddenNetworkPrompt()
+          }
+        }
+      }
+    }
     }
     }
   }
@@ -1618,7 +2022,7 @@ Panel {
     readonly property bool isPasswordOpen: root.passwordSsid !== "" && root.passwordSsid === (net ? net.ssid : "")
 
     function submitCredentials() {
-      if (!net || root.busy || root.passwordText.length === 0) return
+      if (!net || root.busy || root.hiddenWifiFlowActive || root.passwordText.length === 0) return
       if (!isEnterprise) return root.connectWithPassphrase(net.ssid, root.passwordText)
       if (root.identityText.length > 0) root.connectEnterprise(net.ssid, root.identityText, root.passwordText)
     }
@@ -1673,20 +2077,21 @@ Panel {
       hoverEnabled: true
       acceptedButtons: Qt.LeftButton
       cursorShape: Qt.PointingHandCursor
-      enabled: !root.busy
+      enabled: !root.wifiMutationBusy
 
       // Move the cursor here when the mouse enters; mouse leaving doesn't
       // clear it (so the cursor stays where the mouse last was and
       // subsequent j/k pick up from this row).
-      onContainsMouseChanged: if (containsMouse) { root.cursorActive = true; root.focusSection = "wifi"; root.selectedIndex = row.index; root.wifiActionFocused = false }
+      onContainsMouseChanged: if (containsMouse) { root.cursorActive = true; root.focusSection = "wifi"; root.selectedIndex = row.index; root.hiddenFooterSelected = false; root.wifiActionFocused = false }
 
       onClicked: {
-        if (!row.net) return
+        if (!row.net || root.wifiMutationBusy) return
         // Resync cursor in case keyboard nav moved it away while the mouse
         // stayed parked on this row — the click target is unambiguously here.
         root.cursorActive = true
         root.focusSection = "wifi"
         root.selectedIndex = row.index
+        root.hiddenFooterSelected = false
         root.wifiActionFocused = false
         if (row.isConnected) {
           root.disconnectRow(row.net.ssid)
@@ -1754,10 +2159,10 @@ Panel {
           anchors.fill: parent
           hoverEnabled: true
           acceptedButtons: Qt.LeftButton
-          enabled: row.canForgetFromLock && !root.busy
+          enabled: row.canForgetFromLock && !root.wifiMutationBusy
           cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-          onContainsMouseChanged: if (containsMouse) { root.cursorActive = true; root.focusSection = "wifi"; root.selectedIndex = row.index; root.wifiActionFocused = true }
-          onClicked: if (row.net) root.forget(row.net)
+          onContainsMouseChanged: if (containsMouse) { root.cursorActive = true; root.focusSection = "wifi"; root.selectedIndex = row.index; root.hiddenFooterSelected = false; root.wifiActionFocused = true }
+          onClicked: if (row.net && !root.wifiMutationBusy) root.forget(row.net)
         }
 
         PanelToolTip {

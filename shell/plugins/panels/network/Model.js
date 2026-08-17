@@ -299,6 +299,32 @@ function wifiSectionTitle(wifiNetworks, index) {
   return ""
 }
 
+function wifiSelectionAfterMove(rowIndex, footerSelected, rowCount, delta) {
+  var count = Math.max(0, parseInt(rowCount, 10) || 0)
+  var direction = delta < 0 ? -1 : 1
+
+  if (footerSelected) {
+    if (direction > 0) return { target: "footer", rowIndex: -1 }
+    if (count === 0) return { target: "dns", rowIndex: -1 }
+    return { target: "row", rowIndex: count - 1 }
+  }
+
+  var index = parseInt(rowIndex, 10)
+  if (!isFinite(index) || index < 0) {
+    if (direction < 0) return { target: "dns", rowIndex: -1 }
+    if (count === 0) return { target: "footer", rowIndex: -1 }
+    return { target: "row", rowIndex: 0 }
+  }
+
+  if (direction < 0) {
+    if (index <= 0) return { target: "dns", rowIndex: -1 }
+    return { target: "row", rowIndex: Math.min(index - 1, count - 1) }
+  }
+
+  if (index >= count - 1) return { target: "footer", rowIndex: -1 }
+  return { target: "row", rowIndex: index + 1 }
+}
+
 function isProtected(security, openSecurity) {
   return security !== openSecurity
 }
@@ -315,6 +341,18 @@ var enterpriseConnectScript =
   " && printf 'set 802-1x.password %s\\nsave\\nquit\\n' \"$pw\" | nmcli connection edit uuid \"$u\" >/dev/null" +
   " && nmcli connection up uuid \"$u\"" +
   " || { nmcli connection delete uuid \"$u\" >/dev/null 2>&1; false; }"
+
+function hiddenConnectionResult(code, userCancelled) {
+  if (code === "connected") return { state: "connected", message: "", focus: "" }
+  if (userCancelled || code === "cancelled") return { state: "cancelled", message: "", focus: "" }
+  if (code === "profile_collision")
+    return { state: "failed", message: "Existing network profile needs manual management", focus: "ssid" }
+  if (code === "auth_or_unavailable")
+    return { state: "failed", message: "Wrong password or network unavailable", focus: "password" }
+  if (code === "timeout")
+    return { state: "failed", message: "Connection timed out", focus: "password" }
+  return { state: "failed", message: "Connection failed", focus: "password" }
+}
 
 function networkFailureReason(reason, reasons) {
   var r = reasons || {}
@@ -361,8 +399,10 @@ if (typeof module !== "undefined") {
     wifiRow: wifiRow,
     sortWifiRows: sortWifiRows,
     wifiSectionTitle: wifiSectionTitle,
+    wifiSelectionAfterMove: wifiSelectionAfterMove,
     isProtected: isProtected,
     enterpriseConnectScript: enterpriseConnectScript,
+    hiddenConnectionResult: hiddenConnectionResult,
     networkFailureReason: networkFailureReason,
     shouldRepromptPassphrase: shouldRepromptPassphrase
   }
